@@ -19,6 +19,7 @@
     h1 { font-size: clamp(24px, 5vw, 65px); line-height: 1.08; margin: 0 0 14px; }
     progress { width: min(240px, 70vw); margin-inline: auto; accent-color: #ad5279; }
     #status { margin: 12px 0 0; font-size: 15px; }
+    #transfer { margin: 4px 0 0; font-size: 14px; font-variant-numeric: tabular-nums; }
     footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding-top: 9px; }
     footer strong { font-size: 14px; }
     button { font: inherit; font-size: 14px; color: #4d2d43; border: 1px solid #ae7997; border-radius: 7px; background: #fff8fa; padding: 5px 12px; cursor: pointer; }
@@ -31,58 +32,192 @@
       <canvas id="game" width="1280" height="720" tabindex="0" aria-label="PCOS Explorer game"></canvas>
       <div id="loading" class="loading">
         <h1>PCOS Explorer</h1>
-        <progress id="progress" max="1" aria-label="Game loading"></progress>
-        <p id="status" role="status">Loading the game…</p>
+        <progress id="progress" max="1" value="0" aria-label="Game loading"></progress>
+        <p id="status" role="status">Downloading game files…</p>
+        <p id="transfer" aria-hidden="true"></p>
         <button id="retry" type="button" hidden>Try again</button>
       </div>
     </div>
     <footer><strong>PCOS Explorer</strong><button id="fullscreen" type="button" disabled>Full screen</button></footer>
   </main>
-  <script src="01/Build/Web_Build.loader.js"></script>
   <script>
-    const config = {"dataUrl":"Build/Web_Build.data.unityweb","frameworkUrl":"01/Build/Web_Build.framework.js.unityweb","codeUrl":"01/Build/Web_Build.wasm.unityweb","streamingAssetsUrl":"01/StreamingAssets","companyName":"PCOS Explorer","productName":"PCOS Explorer","productVersion":"1.0"};
-    const parts = ["01/Build/game-data-1.bin","02/Build/game-data-2.bin","03/Build/game-data-3.bin","02/Build/game-data-4.bin"];
+    const loaderFile = { path: "01/Build/Web_Build.loader.js", size: 118806 };
+    const frameworkFile = { path: "01/Build/Web_Build.framework.js.unityweb", size: 69868 };
+    const wasmFile = { path: "01/Build/Web_Build.wasm.unityweb", size: 5883738 };
+    const dataFiles = [
+      { path: "01/Build/game-data-1.bin", size: 12582912 },
+      { path: "02/Build/game-data-2.bin", size: 12582912 },
+      { path: "03/Build/game-data-3.bin", size: 12582912 },
+      { path: "02/Build/game-data-4.bin", size: 5992439 },
+    ];
+    const files = [loaderFile, frameworkFile, wasmFile, ...dataFiles];
+    const totalBytes = files.reduce((total, file) => total + file.size, 0);
+    const idleSeconds = 35;
+    const downloadShare = 0.9;
+    const downloadedFiles = new Map();
+    const receivedBytes = new Map();
     const canvas = document.getElementById("game");
     const screenView = document.getElementById("screen");
     const loading = document.getElementById("loading");
     const progress = document.getElementById("progress");
     const status = document.getElementById("status");
+    const transfer = document.getElementById("transfer");
     const retry = document.getElementById("retry");
     const fullscreen = document.getElementById("fullscreen");
+    let startingUnity = false;
 
-    retry.addEventListener("click", () => location.reload());
+    retry.addEventListener("click", () => {
+      if (startingUnity) location.reload();
+      else start();
+    });
+
     fullscreen.addEventListener("click", async () => {
       if (document.fullscreenElement) await document.exitFullscreen();
       else await screenView.requestFullscreen();
       canvas.focus();
     });
 
+    function showDownloadProgress() {
+      const loaded = files.reduce((total, file) => total + (receivedBytes.get(file) ?? 0), 0);
+      progress.value = downloadShare * loaded / totalBytes;
+      transfer.textContent = (loaded / 1e6).toFixed(1) + " / " + (totalBytes / 1e6).toFixed(1) + " MB";
+    }
+
+    async function fetchFile(file, cache) {
+      const controller = new AbortController();
+      let timer;
+      const resetTimer = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => controller.abort(), idleSeconds * 1000);
+      };
+      const chunks = [];
+      let bytes = 0;
+      resetTimer();
+
+      try {
+        const response = await fetch(file.path, { signal: controller.signal, cache });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+
+        resetTimer();
+        const reader = response.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          bytes += value.byteLength;
+          if (bytes > file.size) throw new Error("Unexpected file size");
+          chunks.push(value);
+          receivedBytes.set(file, bytes);
+          showDownloadProgress();
+          resetTimer();
+        }
+
+        if (bytes !== file.size) throw new Error("Incomplete download");
+        return new Blob(chunks);
+      } catch (error) {
+        if (controller.signal.aborted) throw new Error("No data received for " + idleSeconds + " seconds");
+        controller.abort();
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async function downloadFile(file) {
+      const name = file.path.split("/").pop();
+      status.textContent = "Downloading " + name + "…";
+
+      try {
+        return await fetchFile(file, "default");
+      } catch {
+        receivedBytes.delete(file);
+        showDownloadProgress();
+        status.textContent = "Retrying " + name + "…";
+      }
+
+      try {
+        return await fetchFile(file, "reload");
+      } catch (error) {
+        receivedBytes.delete(file);
+        showDownloadProgress();
+        throw new Error("Could not download " + name + ". " + error.message + ". Check your connection and try again.");
+      }
+    }
+
+    function loadUnityScript(url) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = url;
+        script.onload = resolve;
+        script.onerror = () => reject(new Error("The game loader could not start. Please try again."));
+        document.head.append(script);
+      });
+    }
+
+    async function launchGame() {
+      const objectUrls = [];
+      let startupTimer;
+      const asUrl = (blob) => {
+        const url = URL.createObjectURL(blob);
+        objectUrls.push(url);
+        return url;
+      };
+
+      try {
+        const loader = new Blob([downloadedFiles.get(loaderFile)], { type: "text/javascript" });
+        const data = new Blob(dataFiles.map((file) => downloadedFiles.get(file)), { type: "application/octet-stream" });
+        const config = {
+          dataUrl: asUrl(data) + "#Web_Build.data.unityweb",
+          frameworkUrl: asUrl(downloadedFiles.get(frameworkFile)) + "#Web_Build.framework.js.unityweb",
+          codeUrl: asUrl(downloadedFiles.get(wasmFile)) + "#Web_Build.wasm.unityweb",
+          streamingAssetsUrl: "01/StreamingAssets",
+          companyName: "PCOS Explorer",
+          productName: "PCOS Explorer",
+          productVersion: "1.0",
+        };
+        const loaderUrl = asUrl(loader);
+        downloadedFiles.clear();
+
+        const runGame = async () => {
+          await loadUnityScript(loaderUrl);
+          await createUnityInstance(canvas, config, (value) => {
+            progress.value = downloadShare + (1 - downloadShare) * value;
+          });
+        };
+        const startupLimit = new Promise((_, reject) => {
+          startupTimer = setTimeout(() => reject(new Error("The game did not finish starting. Please try again.")), 120000);
+        });
+        await Promise.race([runGame(), startupLimit]);
+      } finally {
+        clearTimeout(startupTimer);
+        objectUrls.forEach((url) => URL.revokeObjectURL(url));
+      }
+    }
+
     async function start() {
-      let assembledUrl;
+      retry.hidden = true;
+      transfer.hidden = false;
+      status.textContent = "Downloading game files…";
+      showDownloadProgress();
+
       try {
         const available = document.createElement("canvas").getContext("webgl2");
         if (!available) throw new Error("This game needs a browser with WebGL 2 enabled.");
         available.getExtension("WEBGL_lose_context")?.loseContext();
-        if (parts.length) {
-          const payload = await Promise.all(parts.map(async (name) => {
-            const response = await fetch(name);
-            if (!response.ok) throw new Error("The game files could not be downloaded.");
-            return response.arrayBuffer();
-          }));
-          assembledUrl = URL.createObjectURL(new Blob(payload, {type: "application/octet-stream"}));
-          config.dataUrl = assembledUrl + "#Web_Build.data.unityweb";
+
+        for (const file of files) {
+          if (!downloadedFiles.has(file)) downloadedFiles.set(file, await downloadFile(file));
         }
-        await createUnityInstance(canvas, config, (value) => {
-          progress.value = value;
-        });
+
+        startingUnity = true;
+        transfer.hidden = true;
+        status.textContent = "Starting the game…";
+        await launchGame();
         loading.hidden = true;
         fullscreen.disabled = false;
       } catch (failure) {
-        progress.hidden = true;
         status.textContent = failure instanceof Error ? failure.message : String(failure);
         retry.hidden = false;
-      } finally {
-        if (assembledUrl) URL.revokeObjectURL(assembledUrl);
       }
     }
     start();
